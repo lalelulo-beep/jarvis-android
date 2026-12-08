@@ -9,6 +9,12 @@ echo "==> 1/5 Paquets du système"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv python3-pip ffmpeg curl iptables-persistent >/dev/null
 sudo timedatectl set-timezone Europe/Paris || true
+# Petite machine (1 Go) : on ajoute 2 Go de mémoire d'appoint sur le disque
+RAM_MO=$(free -m | awk '/^Mem:/{print $2}')
+if [ "$RAM_MO" -lt 3000 ] && [ ! -f /swapfile ]; then
+  sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+fi
 echo "==> 2/5 Dossier et lanceur de Jarvis"
 mkdir -p "$DOSSIER"
 cd "$DOSSIER"
@@ -20,7 +26,11 @@ python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q anthropic ollama edge-tts faster-whisper numpy psutil
 echo "==> 4/5 Ollama (mémoire par le sens)"
-curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || echo "(Ollama non installé : la mémoire marchera par mots-clés)"
+if [ "$RAM_MO" -ge 3000 ]; then
+  curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || echo "(Ollama non installé : la mémoire marchera par mots-clés)"
+else
+  echo "(petite machine : pas d'Ollama, la mémoire marchera par mots-clés)"
+fi
 sudo tee /etc/systemd/system/jarvis.service >/dev/null <<SERVICE
 [Unit]
 Description=Jarvis (cerveau)
