@@ -20,10 +20,17 @@ import android.speech.tts.TextToSpeech;
 import android.text.InputType;
 import android.util.Base64;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -38,56 +45,72 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Jarvis sur le téléphone : tu parles, ta demande part à Jarvis sur ton PC, il répond avec sa voix.
- * Peut être choisi comme « Appli d'assistant numérique » (à la place de Gemini / Bixby).
+ * Jarvis sur le téléphone, version « hologramme ».
+ * Touche l'hologramme (ou appui long sur le bouton du téléphone s'il est l'assistant par défaut) et parle :
+ * ta demande part au cerveau de Jarvis, il répond avec sa voix.
  */
 public class MainActivity extends Activity {
 
     private static final int CYAN = Color.parseColor("#29D3FF");
-    private static final int TEXTE = Color.parseColor("#DDE7F0");
-    private static final int GRIS = Color.parseColor("#7C8A99");
+    private static final int TEXTE = Color.parseColor("#DDEBF5");
+    private static final int GRIS = Color.parseColor("#6F8396");
+    private static final int VERT = Color.parseColor("#3DF5A0");
+    private static final int ROUGE = Color.parseColor("#FF5A6E");
+    private static final int VERRE = Color.parseColor("#B30B1626");
+    private static final int BORD = Color.parseColor("#5529D3FF");
     private static final int DEMANDE_MICRO = 42;
+    private static final String[][] RACCOURCIS = {
+            {"☀  Météo", "Quel temps fait-il aujourd'hui ?"},
+            {"⏰  Rappels", "Quels sont mes rappels ?"},
+            {"🖥  Mon PC", "Qu'est-ce qui est ouvert sur mon PC en ce moment ?"},
+            {"⏯  Pause", "Mets pause sur la musique"},
+            {"🔊  Volume +", "Monte le son de 20"},
+            {"🧠  Appris", "Qu'est-ce que tu as appris tout seul récemment ?"},
+            {"📰  Actus", "Quelles sont les actualités du jour ?"},
+            {"🎨  Image", "Dessine-moi un paysage futuriste de nuit"},
+    };
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService reseau = Executors.newSingleThreadExecutor();
 
     private SharedPreferences prefs;
-    private TextView etat;
-    private LinearLayout fil;
+    private HologrammeView holo;
+    private TextView etatHolo, transcription, pointStatut, texteStatut, horloge;
+    private LinearLayout fil, reglages;
     private ScrollView defilement;
-    private Button micro;
-    private EditText saisie;
-    private LinearLayout reglages;
-    private EditText champAdresse, champCode;
+    private EditText saisie, champAdresse, champCode;
 
     private SpeechRecognizer oreille;
     private TextToSpeech voixLocale;
     private MediaPlayer lecteur;
     private boolean ecoute = false;
-    private boolean conversation = false;   // après une réponse, il réécoute (comme sur le PC)
+    private boolean conversation = false;
+    private boolean enLigne = false;
 
-    // ------------------------------------------------------------------ cycle de vie
+    // ================================================================== cycle de vie
     @Override
     protected void onCreate(Bundle sauvegarde) {
         super.onCreate(sauvegarde);
+        Window w = getWindow();
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.parseColor("#03060B"));
+        w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+        w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
         construireEcran();
-        voixLocale = new TextToSpeech(this, statut -> {
-            if (statut == TextToSpeech.SUCCESS) voixLocale.setLanguage(Locale.FRANCE);
+        voixLocale = new TextToSpeech(this, s -> {
+            if (s == TextToSpeech.SUCCESS) voixLocale.setLanguage(Locale.FRANCE);
         });
-        if (adresse().isEmpty() || code().isEmpty()) {
-            reglages.setVisibility(View.VISIBLE);
-            ajouterBulle("Bienvenue ! Mets l'adresse de ton PC et le code secret (Jarvis les a dits au démarrage, "
-                    + "ils sont aussi dans telephone_code.txt), puis touche Enregistrer.", false);
-        } else {
-            traiterIntention(getIntent());
-        }
+        sequenceDemarrage();
+        tickHorloge();
     }
 
     @Override
@@ -102,7 +125,7 @@ public class MainActivity extends Activity {
         boolean assistant = Intent.ACTION_ASSIST.equals(action) || Intent.ACTION_VOICE_COMMAND.equals(action);
         if (assistant && !adresse().isEmpty()) {
             conversation = true;
-            ui.postDelayed(this::ecouter, 250);   // appui long sur le bouton : il écoute tout de suite
+            ui.postDelayed(this::ecouter, 350);
         }
     }
 
@@ -120,14 +143,15 @@ public class MainActivity extends Activity {
         if (voixLocale != null) voixLocale.shutdown();
         if (lecteur != null) lecteur.release();
         reseau.shutdownNow();
+        ui.removeCallbacksAndMessages(null);
     }
 
-    // ------------------------------------------------------------------ écran
-    private int dp(int v) {
+    // ================================================================== écran
+    private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    private GradientDrawable cadre(int fond, int bord, int rayon) {
+    private GradientDrawable verre(int fond, int bord, float rayon) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(fond);
         g.setCornerRadius(dp(rayon));
@@ -135,97 +159,147 @@ public class MainActivity extends Activity {
         return g;
     }
 
-    private void construireEcran() {
-        LinearLayout racine = new LinearLayout(this);
-        racine.setOrientation(LinearLayout.VERTICAL);
-        racine.setPadding(dp(16), dp(20), dp(16), dp(16));
+    private TextView libelle(String t, float taille, int couleur, boolean mono) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setTextSize(taille);
+        v.setTextColor(couleur);
+        if (mono) {
+            v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            v.setLetterSpacing(0.12f);
+        }
+        return v;
+    }
 
+    private void construireEcran() {
+        FrameLayout racine = new FrameLayout(this);
+        racine.addView(new FondHudView(this), new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout colonne = new LinearLayout(this);
+        colonne.setOrientation(LinearLayout.VERTICAL);
+        colonne.setPadding(dp(16), dp(34), dp(16), dp(12));
+        racine.addView(colonne, new FrameLayout.LayoutParams(-1, -1));
+
+        // --- En-tête : nom, statut, heure, réglages
         LinearLayout entete = new LinearLayout(this);
         entete.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titre = new TextView(this);
-        titre.setText("J.A.R.V.I.S.");
-        titre.setTextColor(CYAN);
-        titre.setTextSize(22);
-        titre.setTypeface(Typeface.DEFAULT_BOLD);
-        titre.setLetterSpacing(0.15f);
-        entete.addView(titre, new LinearLayout.LayoutParams(0, -2, 1));
-        Button bReglages = new Button(this);
-        bReglages.setText("⚙");
-        bReglages.setTextColor(CYAN);
-        bReglages.setBackground(cadre(Color.TRANSPARENT, 0, 20));
-        bReglages.setOnClickListener(v -> reglages.setVisibility(
-                reglages.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-        entete.addView(bReglages, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        racine.addView(entete);
+        LinearLayout titres = new LinearLayout(this);
+        titres.setOrientation(LinearLayout.VERTICAL);
+        TextView titre = libelle("J.A.R.V.I.S.", 21, CYAN, true);
+        titre.setShadowLayer(dp(10), 0, 0, CYAN);
+        titres.addView(titre);
+        LinearLayout statut = new LinearLayout(this);
+        statut.setGravity(Gravity.CENTER_VERTICAL);
+        pointStatut = libelle("●", 10, GRIS, false);
+        texteStatut = libelle("  INITIALISATION…", 10, GRIS, true);
+        statut.addView(pointStatut);
+        statut.addView(texteStatut);
+        titres.addView(statut);
+        entete.addView(titres, new LinearLayout.LayoutParams(0, -2, 1));
+        horloge = libelle("--:--", 14, CYAN, true);
+        entete.addView(horloge);
+        TextView boutonReglages = libelle("  ⚙", 22, CYAN, false);
+        boutonReglages.setOnClickListener(v -> basculerReglages());
+        entete.addView(boutonReglages);
+        colonne.addView(entete);
 
-        etat = new TextView(this);
-        etat.setTextColor(GRIS);
-        etat.setTextSize(13);
-        etat.setText("Prêt");
-        racine.addView(etat);
-
-        // Réglages : adresse du PC + code secret
+        // --- Panneau de réglages (caché)
         reglages = new LinearLayout(this);
         reglages.setOrientation(LinearLayout.VERTICAL);
+        reglages.setPadding(dp(14), dp(14), dp(14), dp(14));
+        reglages.setBackground(verre(VERRE, BORD, 16));
         reglages.setVisibility(View.GONE);
-        reglages.setPadding(dp(12), dp(12), dp(12), dp(12));
-        reglages.setBackground(cadre(Color.parseColor("#0C1422"), Color.parseColor("#1E3A55"), 14));
-        champAdresse = champ("Adresse du PC (ex. 192.168.1.20:8765)", adresse(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        champCode = champ("Code secret (telephone_code.txt)", code(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        reglages.addView(libelle("LIAISON AVEC LE CERVEAU", 11, CYAN, true));
+        champAdresse = champ("Adresse (ex. 100.114.230.56:8765)", adresse(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        champCode = champ("Code secret", code(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         reglages.addView(champAdresse);
         reglages.addView(champCode);
         LinearLayout boutons = new LinearLayout(this);
         Button enregistrer = bouton("Enregistrer");
         enregistrer.setOnClickListener(v -> enregistrerReglages());
-        Button assistant = bouton("Mettre Jarvis à la place de Gemini");
+        Button assistant = bouton("Remplacer Gemini / Bixby");
         assistant.setOnClickListener(v -> ouvrirReglagesAssistant());
-        boutons.addView(enregistrer, new LinearLayout.LayoutParams(0, -2, 1));
-        boutons.addView(assistant, new LinearLayout.LayoutParams(0, -2, 2));
+        LinearLayout.LayoutParams pb = new LinearLayout.LayoutParams(0, -2, 1);
+        pb.rightMargin = dp(8);
+        boutons.addView(enregistrer, pb);
+        boutons.addView(assistant, new LinearLayout.LayoutParams(0, -2, 1.4f));
         reglages.addView(boutons);
         LinearLayout.LayoutParams pr = new LinearLayout.LayoutParams(-1, -2);
         pr.topMargin = dp(10);
-        racine.addView(reglages, pr);
+        colonne.addView(reglages, pr);
 
-        // Fil de la conversation
+        // --- L'hologramme
+        holo = new HologrammeView(this);
+        holo.setOnClickListener(v -> {
+            vibrer();
+            if (ecoute) arreterEcoute();
+            else if (holo.getEtat() == HologrammeView.Etat.PAROLE) { arreterLecture(); apresParole(); }
+            else { conversation = true; ecouter(); }
+        });
+        holo.setOnLongClickListener(v -> { basculerReglages(); return true; });
+        int hauteurHolo = Math.round(getResources().getDisplayMetrics().heightPixels * 0.34f);
+        colonne.addView(holo, new LinearLayout.LayoutParams(-1, hauteurHolo));
+
+        etatHolo = libelle("TOUCHE LE RÉACTEUR POUR PARLER", 11, CYAN, true);
+        etatHolo.setGravity(Gravity.CENTER);
+        colonne.addView(etatHolo, new LinearLayout.LayoutParams(-1, -2));
+        transcription = libelle("", 15, TEXTE, false);
+        transcription.setGravity(Gravity.CENTER);
+        transcription.setTypeface(Typeface.DEFAULT, Typeface.ITALIC);
+        transcription.setPadding(dp(8), dp(6), dp(8), dp(2));
+        colonne.addView(transcription, new LinearLayout.LayoutParams(-1, -2));
+
+        // --- Conversation
         defilement = new ScrollView(this);
+        defilement.setVerticalFadingEdgeEnabled(true);
+        defilement.setFadingEdgeLength(dp(24));
         fil = new LinearLayout(this);
         fil.setOrientation(LinearLayout.VERTICAL);
-        fil.setPadding(0, dp(8), 0, dp(8));
+        fil.setPadding(0, dp(6), 0, dp(6));
         defilement.addView(fil);
-        racine.addView(defilement, new LinearLayout.LayoutParams(-1, 0, 1));
+        colonne.addView(defilement, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        // Saisie texte + gros bouton micro
+        // --- Raccourcis
+        HorizontalScrollView barre = new HorizontalScrollView(this);
+        barre.setHorizontalScrollBarEnabled(false);
+        LinearLayout puces = new LinearLayout(this);
+        for (String[] r : RACCOURCIS) {
+            TextView puce = libelle(r[0], 13, TEXTE, false);
+            puce.setPadding(dp(14), dp(8), dp(14), dp(8));
+            puce.setBackground(verre(VERRE, BORD, 18));
+            puce.setOnClickListener(v -> { vibrer(); conversation = false; envoyer(r[1]); });
+            LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-2, -2);
+            pp.rightMargin = dp(8);
+            puces.addView(puce, pp);
+        }
+        barre.addView(puces);
+        LinearLayout.LayoutParams pbarre = new LinearLayout.LayoutParams(-1, -2);
+        pbarre.topMargin = dp(6);
+        pbarre.bottomMargin = dp(8);
+        colonne.addView(barre, pbarre);
+
+        // --- Saisie
         LinearLayout bas = new LinearLayout(this);
         bas.setGravity(Gravity.CENTER_VERTICAL);
-        saisie = champ("Écris à Jarvis…", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        bas.setPadding(dp(6), dp(4), dp(6), dp(4));
+        bas.setBackground(verre(VERRE, BORD, 26));
+        saisie = new EditText(this);
+        saisie.setHint("Écris à Jarvis…");
+        saisie.setHintTextColor(GRIS);
+        saisie.setTextColor(TEXTE);
+        saisie.setBackground(null);
+        saisie.setSingleLine(true);
+        saisie.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         saisie.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        saisie.setOnEditorActionListener((v, id, ev) -> {
-            String t = saisie.getText().toString().trim();
-            if (!t.isEmpty()) {
-                saisie.setText("");
-                conversation = false;
-                envoyer(t);
-            }
-            return true;
-        });
+        saisie.setPadding(dp(12), dp(8), dp(8), dp(8));
+        saisie.setOnEditorActionListener((v, id, ev) -> { envoyerSaisie(); return true; });
         bas.addView(saisie, new LinearLayout.LayoutParams(0, -2, 1));
-        micro = new Button(this);
-        micro.setText("🎙");
-        micro.setTextSize(26);
-        micro.setTextColor(Color.BLACK);
-        micro.setBackground(cadre(CYAN, 0, 40));
-        micro.setOnClickListener(v -> {
-            if (ecoute) {
-                arreterEcoute();
-            } else {
-                conversation = true;
-                ecouter();
-            }
-        });
-        LinearLayout.LayoutParams pm = new LinearLayout.LayoutParams(dp(76), dp(76));
-        pm.leftMargin = dp(10);
-        bas.addView(micro, pm);
-        racine.addView(bas);
+        TextView envoi = libelle("➤", 20, Color.BLACK, false);
+        envoi.setGravity(Gravity.CENTER);
+        envoi.setBackground(verre(CYAN, 0, 22));
+        envoi.setOnClickListener(v -> { vibrer(); envoyerSaisie(); });
+        bas.addView(envoi, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        colonne.addView(bas, new LinearLayout.LayoutParams(-1, -2));
 
         setContentView(racine);
     }
@@ -239,9 +313,9 @@ public class MainActivity extends Activity {
         e.setTextColor(TEXTE);
         e.setHintTextColor(GRIS);
         e.setPadding(dp(12), dp(10), dp(12), dp(10));
-        e.setBackground(cadre(Color.parseColor("#0C1422"), Color.parseColor("#1E3A55"), 12));
+        e.setBackground(verre(Color.parseColor("#990A1220"), BORD, 12));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-        p.bottomMargin = dp(8);
+        p.topMargin = dp(8);
         e.setLayoutParams(p);
         return e;
     }
@@ -251,30 +325,124 @@ public class MainActivity extends Activity {
         b.setText(texte);
         b.setAllCaps(false);
         b.setTextColor(CYAN);
-        b.setBackground(cadre(Color.TRANSPARENT, CYAN, 12));
+        b.setBackground(verre(Color.TRANSPARENT, CYAN, 12));
         return b;
     }
 
+    private void vibrer() {
+        holo.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+    }
+
+    private void basculerReglages() {
+        reglages.setVisibility(reglages.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+    }
+
+    private void envoyerSaisie() {
+        String t = saisie.getText().toString().trim();
+        if (!t.isEmpty()) {
+            saisie.setText("");
+            conversation = false;
+            envoyer(t);
+        }
+    }
+
+    /** Ajoute une bulle ; celles de Jarvis s'écrivent lettre par lettre. */
     private void ajouterBulle(String texte, boolean moi) {
-        TextView t = new TextView(this);
-        t.setText(texte);
-        t.setTextSize(16);
-        t.setTextColor(moi ? Color.BLACK : TEXTE);
-        t.setPadding(dp(14), dp(10), dp(14), dp(10));
-        t.setBackground(cadre(moi ? CYAN : Color.parseColor("#101B2B"), moi ? 0 : Color.parseColor("#1E3A55"), 16));
+        LinearLayout carte = new LinearLayout(this);
+        carte.setOrientation(LinearLayout.VERTICAL);
+        carte.setPadding(dp(14), dp(10), dp(14), dp(10));
+        carte.setBackground(moi ? verre(Color.parseColor("#3329D3FF"), Color.parseColor("#9929D3FF"), 16)
+                : verre(VERRE, BORD, 16));
+        TextView entete = libelle(moi ? "TOI" : "JARVIS", 9, moi ? CYAN : Color.parseColor("#8FB8CC"), true);
+        carte.addView(entete);
+        TextView corps = libelle("", 15.5f, TEXTE, false);
+        corps.setLineSpacing(0, 1.1f);
+        carte.addView(corps);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
         p.topMargin = dp(8);
         p.gravity = moi ? Gravity.END : Gravity.START;
-        if (moi) p.leftMargin = dp(48); else p.rightMargin = dp(48);
-        fil.addView(t, p);
+        if (moi) p.leftMargin = dp(48); else p.rightMargin = dp(36);
+        fil.addView(carte, p);
+        carte.setAlpha(0f);
+        carte.setTranslationY(dp(12));
+        carte.animate().alpha(1f).translationY(0).setDuration(260).setInterpolator(new DecelerateInterpolator()).start();
+        if (moi) {
+            corps.setText(texte);
+            defiler();
+        } else {
+            machineAEcrire(corps, texte, 0);
+        }
+    }
+
+    private void machineAEcrire(TextView v, String texte, int n) {
+        int pas = Math.max(1, texte.length() / 90);
+        int fin = Math.min(texte.length(), n + pas);
+        v.setText(texte.substring(0, fin) + (fin < texte.length() ? "▌" : ""));
+        defiler();
+        if (fin < texte.length()) ui.postDelayed(() -> machineAEcrire(v, texte, fin), 16);
+    }
+
+    private void defiler() {
         defilement.post(() -> defilement.fullScroll(View.FOCUS_DOWN));
     }
 
     private void montrerEtat(String texte) {
-        ui.post(() -> etat.setText(texte));
+        ui.post(() -> etatHolo.setText(texte));
     }
 
-    // ------------------------------------------------------------------ réglages
+    private void statut(boolean ok, String texte) {
+        ui.post(() -> {
+            enLigne = ok;
+            pointStatut.setTextColor(ok ? VERT : ROUGE);
+            texteStatut.setText("  " + texte);
+            texteStatut.setTextColor(ok ? Color.parseColor("#9FE8C6") : Color.parseColor("#FF9AA6"));
+        });
+    }
+
+    private void tickHorloge() {
+        horloge.setText(new SimpleDateFormat("HH:mm", Locale.FRANCE).format(new Date()));
+        ui.postDelayed(this::tickHorloge, 15000);
+    }
+
+    // ================================================================== démarrage
+    private void sequenceDemarrage() {
+        holo.setEtat(HologrammeView.Etat.DEMARRAGE);
+        montrerEtat("INITIALISATION DES SYSTÈMES…");
+        ui.postDelayed(() -> {
+            holo.setEtat(HologrammeView.Etat.REPOS);
+            if (adresse().isEmpty() || code().isEmpty()) {
+                reglages.setVisibility(View.VISIBLE);
+                statut(false, "NON CONFIGURÉ");
+                montrerEtat("RÈGLE LA LIAISON AVEC TON JARVIS");
+                ajouterBulle("Bonjour Alexis. Entre l'adresse de mon cerveau et le code secret pour qu'on se connecte.", false);
+            } else {
+                montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER");
+                verifierLiaison(true);
+                traiterIntention(getIntent());
+            }
+        }, 1600);
+    }
+
+    private void verifierLiaison(boolean saluer) {
+        reseau.execute(() -> {
+            try {
+                JSONObject r = requete("GET", "/ping", null);
+                statut(true, "EN LIGNE · " + r.optString("nom", "JARVIS").toUpperCase(Locale.FRANCE));
+                if (saluer && fil.getChildCount() == 0) ui.post(() -> ajouterBulle(salutation(), false));
+            } catch (Exception e) {
+                statut(false, "HORS LIGNE");
+            }
+        });
+        ui.postDelayed(() -> verifierLiaison(false), 30000);
+    }
+
+    private String salutation() {
+        int h = Integer.parseInt(new SimpleDateFormat("H", Locale.FRANCE).format(new Date()));
+        String moment = h < 5 ? "Encore debout" : h < 12 ? "Bonjour" : h < 18 ? "Bon après-midi" : "Bonsoir";
+        return moment + ", Alexis. Tous les systèmes sont opérationnels. Que puis-je faire pour toi ?";
+    }
+
+    // ================================================================== réglages
     private String adresse() {
         return prefs.getString("adresse", "").trim();
     }
@@ -288,19 +456,25 @@ public class MainActivity extends Activity {
         if (!a.isEmpty() && !a.contains(":")) a = a + ":8765";
         prefs.edit().putString("adresse", a).putString("code", champCode.getText().toString().trim()).apply();
         champAdresse.setText(a);
-        montrerEtat("Vérification de la connexion…");
+        montrerEtat("CONNEXION AU CERVEAU…");
+        holo.setEtat(HologrammeView.Etat.REFLEXION);
         reseau.execute(() -> {
             try {
                 JSONObject r = requete("GET", "/ping", null);
                 ui.post(() -> {
                     reglages.setVisibility(View.GONE);
-                    ajouterBulle("Connecté à " + r.optString("nom", "Jarvis") + " sur ton PC. Touche le micro et parle.", false);
-                    montrerEtat("Prêt");
+                    holo.setEtat(HologrammeView.Etat.REPOS);
+                    statut(true, "EN LIGNE · " + r.optString("nom", "JARVIS").toUpperCase(Locale.FRANCE));
+                    montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER");
+                    ajouterBulle("Liaison établie. Je suis à toi, Alexis.", false);
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    holo.setEtat(HologrammeView.Etat.ERREUR);
+                    statut(false, "HORS LIGNE");
+                    montrerEtat("LIAISON IMPOSSIBLE");
                     ajouterBulle("Connexion impossible : " + e.getMessage(), false);
-                    montrerEtat("Pas connecté");
+                    ui.postDelayed(() -> holo.setEtat(HologrammeView.Etat.REPOS), 2500);
                 });
             }
         });
@@ -309,13 +483,13 @@ public class MainActivity extends Activity {
     private void ouvrirReglagesAssistant() {
         try {
             startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
-            ajouterBulle("Dans « Appli d'assistant numérique » (ou « Appli assistant par défaut »), choisis Jarvis.", false);
+            ajouterBulle("Dans « Appli d'assistant numérique », choisis Jarvis.", false);
         } catch (Exception e) {
             startActivity(new Intent(Settings.ACTION_SETTINGS));
         }
     }
 
-    // ------------------------------------------------------------------ oreille (reconnaissance vocale du téléphone)
+    // ================================================================== oreille
     private void ecouter() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, DEMANDE_MICRO);
@@ -336,23 +510,27 @@ public class MainActivity extends Activity {
         i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
         i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
         ecoute = true;
-        micro.setBackground(cadre(Color.parseColor("#FF5A6E"), 0, 40));
-        montrerEtat("Je t'écoute…");
+        holo.setEtat(HologrammeView.Etat.ECOUTE);
+        montrerEtat("JE T'ÉCOUTE…");
+        transcription.setText("");
         oreille.startListening(i);
     }
 
     private void arreterEcoute() {
         if (oreille != null && ecoute) oreille.cancel();
         ecoute = false;
-        if (micro != null) micro.setBackground(cadre(CYAN, 0, 40));
+        if (holo != null && holo.getEtat() == HologrammeView.Etat.ECOUTE) {
+            holo.setEtat(HologrammeView.Etat.REPOS);
+            montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER");
+        }
     }
 
     @Override
-    public void onRequestPermissionsResult(int code, String[] permissions, int[] resultats) {
-        super.onRequestPermissionsResult(code, permissions, resultats);
-        if (code == DEMANDE_MICRO && resultats.length > 0 && resultats[0] == PackageManager.PERMISSION_GRANTED) {
+    public void onRequestPermissionsResult(int requete, String[] permissions, int[] resultats) {
+        super.onRequestPermissionsResult(requete, permissions, resultats);
+        if (requete == DEMANDE_MICRO && resultats.length > 0 && resultats[0] == PackageManager.PERMISSION_GRANTED) {
             ecouter();
-        } else if (code == DEMANDE_MICRO) {
+        } else if (requete == DEMANDE_MICRO) {
             ajouterBulle("Sans le micro, je ne peux que lire ce que tu écris.", false);
         }
     }
@@ -360,25 +538,26 @@ public class MainActivity extends Activity {
     private class Ecouteur implements RecognitionListener {
         @Override public void onReadyForSpeech(Bundle b) { }
         @Override public void onBeginningOfSpeech() { }
-        @Override public void onRmsChanged(float rms) { }
+        @Override public void onRmsChanged(float rms) { holo.setNiveauMicro(rms); }
         @Override public void onBufferReceived(byte[] buf) { }
-        @Override public void onEndOfSpeech() { montrerEtat("…"); }
+        @Override public void onEndOfSpeech() { montrerEtat("ANALYSE…"); }
         @Override public void onEvent(int type, Bundle b) { }
 
         @Override
         public void onPartialResults(Bundle b) {
             ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-            if (r != null && !r.isEmpty()) montrerEtat("« " + r.get(0) + " »");
+            if (r != null && !r.isEmpty()) transcription.setText("« " + r.get(0) + " »");
         }
 
         @Override
         public void onResults(Bundle b) {
             ecoute = false;
-            micro.setBackground(cadre(CYAN, 0, 40));
             ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            transcription.setText("");
             if (r == null || r.isEmpty() || r.get(0).trim().isEmpty()) {
                 conversation = false;
-                montrerEtat("Prêt");
+                holo.setEtat(HologrammeView.Etat.REPOS);
+                montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER");
                 return;
             }
             String t = r.get(0).trim();
@@ -386,7 +565,8 @@ public class MainActivity extends Activity {
             if (n.equals("merci") || n.equals("stop") || n.equals("c'est tout") || n.equals("merci jarvis")) {
                 conversation = false;
                 ajouterBulle(t, true);
-                montrerEtat("Prêt");
+                ajouterBulle("Avec plaisir, Alexis.", false);
+                parler("Avec plaisir, Alexis.", "");
                 return;
             }
             envoyer(t);
@@ -395,20 +575,19 @@ public class MainActivity extends Activity {
         @Override
         public void onError(int erreur) {
             ecoute = false;
-            micro.setBackground(cadre(CYAN, 0, 40));
-            conversation = false;   // silence ou bruit : on arrête la conversation
-            if (erreur == SpeechRecognizer.ERROR_NO_MATCH || erreur == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                montrerEtat("Prêt");
-            } else {
-                montrerEtat("Micro indisponible (erreur " + erreur + ")");
-            }
+            conversation = false;
+            transcription.setText("");
+            holo.setEtat(HologrammeView.Etat.REPOS);
+            montrerEtat(erreur == SpeechRecognizer.ERROR_NO_MATCH || erreur == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    ? "TOUCHE LE RÉACTEUR POUR PARLER" : "MICRO INDISPONIBLE (" + erreur + ")");
         }
     }
 
-    // ------------------------------------------------------------------ envoi au PC
+    // ================================================================== cerveau
     private void envoyer(String texte) {
         ajouterBulle(texte, true);
-        montrerEtat("Jarvis réfléchit…");
+        holo.setEtat(HologrammeView.Etat.REFLEXION);
+        montrerEtat("TRAITEMENT EN COURS…");
         reseau.execute(() -> {
             try {
                 JSONObject demande = new JSONObject();
@@ -417,28 +596,32 @@ public class MainActivity extends Activity {
                 JSONObject r = requete("POST", "/demande", demande.toString());
                 String reponse = r.optString("reponse", "");
                 String audio = r.optString("audio_mp3", "");
+                statut(true, "EN LIGNE · JARVIS");
                 ui.post(() -> {
+                    vibrer();
                     ajouterBulle(reponse.isEmpty() ? "(pas de réponse)" : reponse, false);
-                    montrerEtat("Prêt");
                     parler(reponse, audio);
                 });
             } catch (Exception e) {
+                statut(false, "HORS LIGNE");
                 ui.post(() -> {
                     conversation = false;
-                    ajouterBulle("Je n'arrive pas à joindre ton PC (" + e.getMessage() + "). "
-                            + "Il est allumé, avec Jarvis lancé, et tu es sur le même Wi-Fi (ou Tailscale) ?", false);
-                    montrerEtat("Pas connecté");
+                    holo.setEtat(HologrammeView.Etat.ERREUR);
+                    montrerEtat("LIAISON PERDUE");
+                    ajouterBulle("Je n'arrive pas à joindre mon cerveau (" + e.getMessage()
+                            + "). Vérifie que Tailscale est allumé sur ton téléphone.", false);
+                    ui.postDelayed(() -> { holo.setEtat(HologrammeView.Etat.REPOS); montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER"); }, 3000);
                 });
             }
         });
     }
 
     private JSONObject requete(String methode, String chemin, String corps) throws Exception {
-        if (adresse().isEmpty()) throw new Exception("adresse du PC non réglée");
+        if (adresse().isEmpty()) throw new Exception("adresse non réglée");
         HttpURLConnection c = (HttpURLConnection) new URL("http://" + adresse() + chemin).openConnection();
         c.setRequestMethod(methode);
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(120000);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(180000);
         c.setRequestProperty("Authorization", "Bearer " + code());
         if (corps != null) {
             c.setDoOutput(true);
@@ -457,14 +640,15 @@ public class MainActivity extends Activity {
             in.close();
         }
         c.disconnect();
-        String texte = tampon.toString("UTF-8");
         if (statut == 401) throw new Exception("code secret incorrect");
         if (statut >= 400) throw new Exception("erreur " + statut);
-        return new JSONObject(texte);
+        return new JSONObject(tampon.toString("UTF-8"));
     }
 
-    // ------------------------------------------------------------------ voix
+    // ================================================================== voix
     private void parler(String texte, String audioBase64) {
+        holo.setEtat(HologrammeView.Etat.PAROLE);
+        montrerEtat("JARVIS PARLE · TOUCHE POUR COUPER");
         if (audioBase64 != null && !audioBase64.isEmpty()) {
             try {
                 File f = new File(getCacheDir(), "reponse.mp3");
@@ -477,10 +661,9 @@ public class MainActivity extends Activity {
                 lecteur.setOnCompletionListener(mp -> apresParole());
                 lecteur.prepare();
                 lecteur.start();
-                montrerEtat("Jarvis parle…");
                 return;
-            } catch (Exception e) {
-                // on passe à la voix du téléphone
+            } catch (Exception ignored) {
+                // voix du téléphone en secours
             }
         }
         if (voixLocale != null && texte != null && !texte.isEmpty()) {
@@ -493,9 +676,7 @@ public class MainActivity extends Activity {
 
     private void arreterLecture() {
         if (lecteur != null) {
-            try {
-                lecteur.stop();
-            } catch (Exception ignored) { }
+            try { lecteur.stop(); } catch (Exception ignored) { }
             lecteur.release();
             lecteur = null;
         }
@@ -503,7 +684,8 @@ public class MainActivity extends Activity {
     }
 
     private void apresParole() {
-        montrerEtat("Prêt");
-        if (conversation && !isFinishing()) ui.postDelayed(this::ecouter, 300);   // il réécoute pour la suite
+        if (holo.getEtat() == HologrammeView.Etat.PAROLE) holo.setEtat(HologrammeView.Etat.REPOS);
+        montrerEtat("TOUCHE LE RÉACTEUR POUR PARLER");
+        if (conversation && !isFinishing()) ui.postDelayed(this::ecouter, 350);
     }
 }
