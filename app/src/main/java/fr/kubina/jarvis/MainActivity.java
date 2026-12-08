@@ -5,6 +5,12 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.media.audiofx.Visualizer;
+import android.os.BatteryManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -57,7 +63,7 @@ import java.util.concurrent.Executors;
  * Touche l'hologramme (ou appui long sur le bouton du téléphone s'il est l'assistant par défaut) et parle :
  * ta demande part au cerveau de Jarvis, il répond avec sa voix.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements SensorEventListener {
 
     private static final int CYAN = Color.parseColor("#29D3FF");
     private static final int TEXTE = Color.parseColor("#DDEBF5");
@@ -94,6 +100,8 @@ public class MainActivity extends Activity {
     private boolean ecoute = false;
     private boolean conversation = false;
     private boolean enLigne = false;
+    private SensorManager capteurs;
+    private Visualizer visualiseur;
 
     // ================================================================== cycle de vie
     @Override
@@ -130,11 +138,29 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        capteurs = (SensorManager) getSystemService(SENSOR_SERVICE);
+        Sensor gravite = capteurs == null ? null : capteurs.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        if (gravite == null && capteurs != null) gravite = capteurs.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (gravite != null) capteurs.registerListener(this, gravite, SensorManager.SENSOR_DELAY_GAME);
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         conversation = false;
         arreterEcoute();
+        if (capteurs != null) capteurs.unregisterListener(this);
     }
+
+    @Override
+    public void onSensorChanged(SensorEvent e) {
+        if (holo != null) holo.setInclinaison(e.values[0], e.values[1]);
+    }
+
+    @Override
+    public void onAccuracyChanged(Sensor s, int precision) { }
 
     @Override
     protected void onDestroy() {
@@ -232,6 +258,7 @@ public class MainActivity extends Activity {
         holo = new HologrammeView(this);
         holo.setOnClickListener(v -> {
             vibrer();
+            holo.onde();
             if (ecoute) arreterEcoute();
             else if (holo.getEtat() == HologrammeView.Etat.PAROLE) { arreterLecture(); apresParole(); }
             else { conversation = true; ecouter(); }
@@ -400,13 +427,22 @@ public class MainActivity extends Activity {
     }
 
     private void tickHorloge() {
-        horloge.setText(new SimpleDateFormat("HH:mm", Locale.FRANCE).format(new Date()));
+        String heure = new SimpleDateFormat("HH:mm", Locale.FRANCE).format(new Date());
+        horloge.setText(heure);
+        int batterie = -1;
+        try {
+            BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+            batterie = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+        } catch (Exception ignored) { }
+        holo.setBandeau("J.A.R.V.I.S  •  " + heure + "  •  " + (batterie >= 0 ? "ÉNERGIE " + batterie + "%  •  " : "")
+                + (enLigne ? "LIAISON SÉCURISÉE" : "LIAISON PERDUE") + "  •  SYSTÈMES NOMINAUX  •  ");
         ui.postDelayed(this::tickHorloge, 15000);
     }
 
     // ================================================================== démarrage
     private void sequenceDemarrage() {
         holo.setEtat(HologrammeView.Etat.DEMARRAGE);
+        Sons.demarrage();
         montrerEtat("INITIALISATION DES SYSTÈMES…");
         ui.postDelayed(() -> {
             holo.setEtat(HologrammeView.Etat.REPOS);
@@ -510,6 +546,7 @@ public class MainActivity extends Activity {
         i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
         i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
         ecoute = true;
+        Sons.ecoute();
         holo.setEtat(HologrammeView.Etat.ECOUTE);
         montrerEtat("JE T'ÉCOUTE…");
         transcription.setText("");
@@ -599,6 +636,7 @@ public class MainActivity extends Activity {
                 statut(true, "EN LIGNE · JARVIS");
                 ui.post(() -> {
                     vibrer();
+                    Sons.reponse();
                     ajouterBulle(reponse.isEmpty() ? "(pas de réponse)" : reponse, false);
                     parler(reponse, audio);
                 });
@@ -606,6 +644,7 @@ public class MainActivity extends Activity {
                 statut(false, "HORS LIGNE");
                 ui.post(() -> {
                     conversation = false;
+                    Sons.erreur();
                     holo.setEtat(HologrammeView.Etat.ERREUR);
                     montrerEtat("LIAISON PERDUE");
                     ajouterBulle("Je n'arrive pas à joindre mon cerveau (" + e.getMessage()
@@ -660,6 +699,7 @@ public class MainActivity extends Activity {
                 lecteur.setDataSource(f.getAbsolutePath());
                 lecteur.setOnCompletionListener(mp -> apresParole());
                 lecteur.prepare();
+                brancherSpectre(lecteur.getAudioSessionId());
                 lecteur.start();
                 return;
             } catch (Exception ignored) {
@@ -674,7 +714,49 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Le vrai spectre de la voix de Jarvis anime l'hologramme pendant qu'il parle. */
+    private void brancherSpectre(int session) {
+        debrancherSpectre();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            visualiseur = new Visualizer(session);
+            visualiseur.setCaptureSize(Math.min(512, Visualizer.getCaptureSizeRange()[1]));
+            visualiseur.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                @Override public void onWaveFormDataCapture(Visualizer v, byte[] onde, int taux) { }
+
+                @Override
+                public void onFftDataCapture(Visualizer v, byte[] fft, int taux) {
+                    int bandes = 48;
+                    float[] b = new float[bandes];
+                    int n = fft.length / 2;
+                    for (int i = 0; i < bandes; i++) {
+                        // bandes logarithmiques : plus de détail dans les graves et médiums de la voix
+                        int k0 = (int) Math.max(1, Math.pow(n, (double) i / bandes)), k1 = (int) Math.max(k0 + 1, Math.pow(n, (double) (i + 1) / bandes));
+                        float m = 0;
+                        for (int k = k0; k < k1 && 2 * k + 1 < fft.length; k++) {
+                            float re = fft[2 * k], im = fft[2 * k + 1];
+                            m = Math.max(m, (float) Math.hypot(re, im));
+                        }
+                        b[i] = Math.min(1f, (float) (Math.log10(1 + m) / 2.1));
+                    }
+                    holo.setSpectre(b);
+                }
+            }, Visualizer.getMaxCaptureRate() / 2, false, true);
+            visualiseur.setEnabled(true);
+        } catch (Exception e) {
+            visualiseur = null;
+        }
+    }
+
+    private void debrancherSpectre() {
+        if (visualiseur != null) {
+            try { visualiseur.setEnabled(false); visualiseur.release(); } catch (Exception ignored) { }
+            visualiseur = null;
+        }
+    }
+
     private void arreterLecture() {
+        debrancherSpectre();
         if (lecteur != null) {
             try { lecteur.stop(); } catch (Exception ignored) { }
             lecteur.release();
