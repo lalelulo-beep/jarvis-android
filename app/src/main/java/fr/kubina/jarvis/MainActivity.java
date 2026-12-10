@@ -112,6 +112,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private FrameLayout voile;
     private LinearLayout feuille;
     private TextView bulleAttente;
+    private TextView diagnostic;
 
     private SpeechRecognizer oreille;
     private TextToSpeech voixLocale;
@@ -548,7 +549,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         f.addView(titre);
 
         f.addView(sectionTitre("Liaison avec le cerveau"));
-        champAdresse = champ("Adresse (ex. 100.114.230.56:8765)", adresse(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        champAdresse = champ("Adresse (ex. 100.114.230.56:8765)", adresse().isEmpty() ? "100.114.230.56:8765" : adresse(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         champCode = champ("Code secret", code(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         f.addView(champAdresse);
         f.addView(champCode);
@@ -564,6 +565,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         LinearLayout.LayoutParams pbs = new LinearLayout.LayoutParams(-1, -2);
         pbs.topMargin = dp(12);
         f.addView(boutons, pbs);
+        diagnostic = texte("", 13, DOUX);
+        diagnostic.setPadding(dp(2), dp(10), dp(2), 0);
+        diagnostic.setVisibility(View.GONE);
+        f.addView(diagnostic);
 
         f.addView(sectionTitre("Préférences"));
         f.addView(interrupteur("Réponses à voix haute", "voix"));
@@ -574,7 +579,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         TextView assistant = boutonTexte("Utiliser Jarvis à la place de Gemini / Bixby", false);
         assistant.setOnClickListener(v -> ouvrirReglagesAssistant());
         f.addView(assistant);
-        TextView version = texte("Jarvis 4.0 · hologramme rendu par la puce graphique", 11, GRIS);
+        TextView version = texte("Jarvis 4.1 · hologramme rendu par la puce graphique", 11, GRIS);
         version.setGravity(Gravity.CENTER);
         version.setPadding(0, dp(16), 0, 0);
         f.addView(version);
@@ -605,7 +610,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void ouvrirReglages() {
-        champAdresse.setText(adresse());
+        if (!adresse().isEmpty()) champAdresse.setText(adresse());
         champCode.setText(code());
         voile.setVisibility(View.VISIBLE);
         voile.setAlpha(0f);
@@ -860,10 +865,17 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void enregistrerReglages(boolean fermer) {
-        String a = champAdresse.getText().toString().trim().replaceFirst("^https?://", "").replaceAll("/+$", "");
+        String a = champAdresse.getText().toString().replaceAll("\\s+", "").replaceFirst("^https?://", "")
+                .replaceAll("/.*$", "").replace(',', '.').replace(';', ':');
         if (!a.isEmpty() && !a.contains(":")) a = a + ":8765";
-        prefs.edit().putString("adresse", a).putString("code", champCode.getText().toString().trim()).apply();
+        String c = champCode.getText().toString().replaceAll("\\s+", "").toLowerCase(Locale.ROOT)
+                .replace('—', '-').replace('–', '-').replace('_', '-');
+        prefs.edit().putString("adresse", a).putString("code", c).apply();
         champAdresse.setText(a);
+        champCode.setText(c);
+        diagnostic.setVisibility(View.VISIBLE);
+        diagnostic.setTextColor(DOUX);
+        diagnostic.setText("Test de la liaison avec " + a + "…");
         montrerEtat("Connexion au cerveau…");
         etat(HoloGL.Etat.REFLEXION);
         reseau.execute(() -> {
@@ -875,6 +887,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                     etat(HoloGL.Etat.REPOS);
                     statut(true, "en ligne · " + ms + " ms");
                     montrerEtat("Touche le cœur pour parler");
+                    diagnostic.setTextColor(VERT);
+                    diagnostic.setText("✓ Liaison établie en " + ms + " ms.");
                     Toast.makeText(this, "Liaison établie (" + ms + " ms)", Toast.LENGTH_SHORT).show();
                     if (fermer) fermerReglages();
                 });
@@ -883,11 +897,28 @@ public class MainActivity extends Activity implements SensorEventListener {
                     etat(HoloGL.Etat.ERREUR);
                     statut(false, "hors ligne");
                     montrerEtat("Liaison impossible");
-                    Toast.makeText(this, "Connexion impossible : " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    diagnostic.setTextColor(ROUGE);
+                    diagnostic.setText("✗ " + explication(e));
                     ui.postDelayed(() -> etat(HoloGL.Etat.REPOS), 2500);
                 });
             }
         });
+    }
+
+    /** Une erreur réseau traduite en français clair, avec quoi faire. */
+    private String explication(Exception e) {
+        String m = String.valueOf(e.getMessage());
+        String type = e.getClass().getSimpleName();
+        if (m.contains("code secret")) return "Le serveur répond, mais le code secret n'est pas le bon. Vérifie-le (avec les tirets).";
+        if (m.contains("adresse")) return "Entre l'adresse du serveur.";
+        if (type.contains("UnknownHost") || type.contains("MalformedURL"))
+            return "Adresse mal écrite (" + adresse() + "). Format attendu : 100.114.230.56:8765";
+        if (type.contains("Timeout") || type.contains("Connect") || type.contains("NoRouteToHost") || m.contains("ENETUNREACH")
+                || m.contains("EHOSTUNREACH") || m.contains("ECONNREFUSED"))
+            return "Le téléphone n'atteint pas le serveur. Vérifie que Tailscale est sur « Connected », et que Jarvis "
+                    + "n'est pas exclu dans Tailscale (Réglages de Tailscale → applis exclues). Détail : " + type;
+        if (type.contains("Cleartext")) return "Android bloque la connexion non chiffrée (" + m + ").";
+        return "Connexion impossible : " + type + " — " + m;
     }
 
     private void ouvrirReglagesAssistant() {
@@ -1030,8 +1061,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     son(Sons::erreur);
                     etat(HoloGL.Etat.ERREUR);
                     montrerEtat("Liaison perdue");
-                    ajouterBulle("Je n'arrive pas à joindre mon cerveau (" + e.getMessage()
-                            + "). Vérifie que Tailscale est allumé sur ton téléphone.", false);
+                    ajouterBulle("Je n'arrive pas à joindre mon cerveau. " + explication(e), false);
                     ui.postDelayed(() -> { etat(HoloGL.Etat.REPOS); montrerEtat("Touche le cœur pour parler"); }, 3000);
                 });
             }
