@@ -579,7 +579,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         TextView assistant = boutonTexte("Utiliser Jarvis à la place de Gemini / Bixby", false);
         assistant.setOnClickListener(v -> ouvrirReglagesAssistant());
         f.addView(assistant);
-        TextView version = texte("Jarvis 4.1 · hologramme rendu par la puce graphique", 11, GRIS);
+        TextView version = texte("Jarvis 4.2 · hologramme rendu par la puce graphique", 11, GRIS);
         version.setGravity(Gravity.CENTER);
         version.setPadding(0, dp(16), 0, 0);
         f.addView(version);
@@ -941,6 +941,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             return;
         }
         arreterLecture();
+        numeroReponse++;   // une voix encore en préparation ne doit pas couper ta nouvelle question
         if (oreille == null) {
             oreille = SpeechRecognizer.createSpeechRecognizer(this);
             oreille.setRecognitionListener(new Ecouteur());
@@ -1029,6 +1030,7 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     // ================================================================== cerveau
     private void envoyer(String texte) {
+        numeroReponse++;
         ajouterBulle(texte, true);
         etat(HoloGL.Etat.REFLEXION);
         montrerEtat("Jarvis réfléchit…");
@@ -1039,19 +1041,22 @@ public class MainActivity extends Activity implements SensorEventListener {
                 JSONObject demande = new JSONObject();
                 demande.put("texte", texte);
                 demande.put("voix", voix);
+                demande.put("voix_separee", true);   // le texte arrive tout de suite, la voix juste après
                 long t0 = System.currentTimeMillis();
                 JSONObject r = requete("POST", "/demande", demande.toString());
                 long ms = System.currentTimeMillis() - t0;
                 String reponse = r.optString("reponse", "");
                 String audio = r.optString("audio_mp3", "");
+                String voixId = r.optString("voix_id", "");
                 statut(true, "en ligne · réponse en " + String.format(Locale.FRANCE, "%.1f", ms / 1000f) + " s");
                 ui.post(() -> {
                     retirerAttente();
                     vibrer();
                     son(Sons::reponse);
                     ajouterBulle(reponse.isEmpty() ? "(pas de réponse)" : reponse, false);
-                    if (voix) parler(reponse, audio);
-                    else apresParole();
+                    if (!voix) apresParole();
+                    else if (!voixId.isEmpty()) attendreVoix(reponse, voixId);
+                    else parler(reponse, audio);
                 });
             } catch (Exception e) {
                 statut(false, "hors ligne");
@@ -1065,6 +1070,29 @@ public class MainActivity extends Activity implements SensorEventListener {
                     ui.postDelayed(() -> { etat(HoloGL.Etat.REPOS); montrerEtat("Touche le cœur pour parler"); }, 3000);
                 });
             }
+        });
+    }
+
+    private int numeroReponse = 0;
+
+    /** Le texte est déjà affiché : on récupère la voix préparée par le serveur, puis il parle. */
+    private void attendreVoix(String reponse, String voixId) {
+        int numero = ++numeroReponse;
+        etat(HoloGL.Etat.REPOS);
+        montrerEtat("Préparation de la voix…");
+        reseau.execute(() -> {
+            String audio = "";
+            try {
+                audio = requete("GET", "/voix?id=" + voixId, null).optString("audio_mp3", "");
+            } catch (Exception ignored) {
+                // la voix du téléphone prendra le relais
+            }
+            String a = audio;
+            ui.post(() -> {
+                // entre-temps, tu as peut-être reparlé ou envoyé autre chose : on ne coupe rien
+                if (numero != numeroReponse || ecoute || holo.getEtat() == HoloGL.Etat.REFLEXION) return;
+                parler(reponse, a);
+            });
         });
     }
 
